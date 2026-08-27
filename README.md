@@ -132,3 +132,7 @@ project-audit/
 
 `references/` 是延迟加载的：走哪条流水线读哪一份，`failure-patterns.md` 更要按它开头的
 触发表命中才读那一节。通读会占掉本该用于逐条取证的注意力。
+
+## License
+
+[MIT](LICENSE)
