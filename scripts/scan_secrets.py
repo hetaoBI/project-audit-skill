@@ -195,6 +195,9 @@ CLASS_RES = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"\d"), re.c
 # ---------------------------------------------------------------- 非凭据敏感信息
 EMAIL_PUBLIC_RE = re.compile(r"@(example\.(com|org|net)|test|localhost|foo|bar|"
                              r"users\.noreply\.github\.com|email\.com|mail\.com)\b", re.I)
+# `git@github.com:owner/repo.git` 是 SSH 的 user@host，不是邮箱——而克隆命令几乎
+# 出现在每个仓库的 README 里，不排掉它这一段会对所有项目误报一条
+SSH_URL_RE = re.compile(r"^(git|hg|svn|_netrc)@", re.I)
 # 连接串 user:pass@host 与 .internal 一类假 TLD 会被邮箱正则吃进来，先排掉
 NOT_A_TLD = {"internal", "intranet", "corp", "lan", "local", "svc", "cluster",
              "prod", "dev", "test", "uat", "sit", "staging"}
@@ -202,7 +205,7 @@ ID18_RE = re.compile(r"\d{18}")
 
 
 def _keep_email(v: str, line: str, start: int) -> bool:
-    if EMAIL_PUBLIC_RE.search(v):
+    if EMAIL_PUBLIC_RE.search(v) or SSH_URL_RE.match(v):
         return False
     if v.rsplit(".", 1)[-1].lower() in NOT_A_TLD:
         return False
