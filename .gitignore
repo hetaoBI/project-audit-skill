@@ -1,0 +1,40 @@
+# 本地插件 / 工具缓存目录，与本技能内容无关
+.claude/
+
+__pycache__/
+*.pyc
+.DS_Store
+
+# 敏感信息：本技能自己也按模式 D 的约定来（真值不进库，只有 example 进）
+.env
+.env.*
+!.env.example
+config.ini
+config.*.ini
+!config.ini.example
+!*.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+.netrc
+.npmrc
+.pypirc
+
+# 备份与本地库：最容易逃过通配、最容易带着真值
+*.bak
+*.backup
+*.old
+*.orig
+*.save
+*.swp
+*.swo
+*~
+*.sqlite
+*.sqlite3
+*.db

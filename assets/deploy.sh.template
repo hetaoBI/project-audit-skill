@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# <PROJECT> 一键部署 / 滚动更新（单机）。拷到项目里改「项目变量」块即可用。
+#
+# 用法:
+#   ./deploy.sh init      首次部署：环境检查 → config 闸门 → 装依赖 → 迁移 → 构建前端 → 装并启动服务
+#   ./deploy.sh update    滚动升级：预检 → 拉代码 → 装依赖 → 迁移 → 构建前端 → 重启 → 健康检查
+#   ./deploy.sh status    打印 git sha / 迁移版本 / 服务状态 / 健康检查
+#   ./deploy.sh logs      跟随日志（透传额外参数给 journalctl / tail）
+#   ./deploy.sh restart   重启并健康检查（改完 config.ini 用这个）
+#
+# 进程管理自动识别：装了本项目 systemd unit 走 systemctl；否则 nohup + pid 文件（本地机）。
+set -Eeuo pipefail
+
+# ── 项目变量：新项目只改这一块 ────────────────────────────────────────────
+PROJECT="<project>"                                  # 小写短名
+SERVICE_NAME="${SERVICE_NAME:-<project>-api}"        # systemd unit 名（不含 .service）
+CONFIG_ENV_VAR="<PROJECT>_CONFIG"                    # 代码读配置用的环境变量名
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BACKEND="${ROOT}/backend"                            # 单体项目改成 "${ROOT}"
+FRONTEND="${ROOT}/frontend"                          # 没有前端留空字符串
+CONFIG_FILE="${BACKEND}/config.ini"
+CONFIG_EXAMPLE="${BACKEND}/config.ini.example"
+APP_MODULE="app.main:app"                            # uvicorn 入口
+HAS_MIGRATIONS=1                                     # 用 alembic 留 1；否则 0
+RUN_DIR="${BACKEND}/run"
+LOG_DIR="${BACKEND}/logs"
+LAST_DEPLOY_FILE="${ROOT}/.last_deploy"
+SERVICE_TPL="${ROOT}/deploy/service.tpl"
+# ─────────────────────────────────────────────────────────────────────────
+
+trap 'log_err "失败于 ${BASH_SOURCE[0]}:${LINENO}（命令：${BASH_COMMAND}）"' ERR
+mkdir -p "${RUN_DIR}" "${LOG_DIR}"
+
+if [[ -t 1 ]]; then
+    C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YLW=$'\033[33m'; C_DIM=$'\033[2m'; C_END=$'\033[0m'
+else C_RED=""; C_GRN=""; C_YLW=""; C_DIM=""; C_END=""; fi
+log_info() { printf '%s[ ok ]%s %s\n' "${C_GRN}" "${C_END}" "$*"; }
+log_warn() { printf '%s[warn]%s %s\n' "${C_YLW}" "${C_END}" "$*" >&2; }
+log_err()  { printf '%s[err ]%s %s\n' "${C_RED}" "${C_END}" "$*" >&2; }
+log_step() { printf '\n%s>> %s%s\n' "${C_DIM}" "$*" "${C_END}"; }
+
+SUDO=""
+if [[ "$(id -u)" != 0 ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+API_PID="${RUN_DIR}/api.pid"
+
+require_cmd() {
+    local missing=()
+    for c in "$@"; do command -v "${c}" >/dev/null 2>&1 || missing+=("${c}"); done
+    if ((${#missing[@]})); then
+        log_err "缺少必需命令: ${missing[*]}"
+        for c in "${missing[@]}"; do
+            case "${c}" in
+                uv)   echo "    装 uv:   curl -LsSf https://astral.sh/uv/install.sh | sh" ;;
+                pnpm) echo "    装 pnpm: npm i -g pnpm" ;;
+                *)    echo "    需要 ${c}" ;;
+            esac
+        done
+        exit 1
+    fi
+}
+
+# config 闸门：没有 config.ini 就从 example 复制、提示去填、然后退出。
+# 绝不拿 example 的占位值继续往下跑——那会把一个连不上库的服务启起来。
+config_gate() {
+    log_step "检查 ${CONFIG_FILE#"${ROOT}"/}"
+    if [[ ! -f "${CONFIG_FILE}" ]]; then
+        [[ -f "${CONFIG_EXAMPLE}" ]] || { log_err "缺少 ${CONFIG_EXAMPLE}，无法生成默认配置"; exit 1; }
+        cp "${CONFIG_EXAMPLE}" "${CONFIG_FILE}"
+        log_warn "已复制 example → config.ini，请编辑填好数据库等配置后重新运行"
+        exit 1
+    fi
+    log_info "config.ini 存在"
+}
+
+# 监听地址的单一真相源是 config.ini；脚本不再写第二份。
+resolve_bind() {
+    local host="" port=""
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        read -r host port < <(python3 - "${CONFIG_FILE}" <<'PY'
+import configparser, sys
+c = configparser.ConfigParser()
+c.read(sys.argv[1])
+for sec in ("app", "server"):
+    if c.has_section(sec) and (c.get(sec, "host", fallback="") or c.get(sec, "port", fallback="")):
+        print(c.get(sec, "host", fallback="") or "127.0.0.1", c.get(sec, "port", fallback="") or "8000")
+        break
+else:
+    print("127.0.0.1", "8000")
+PY
+)
+    fi
+    BIND_HOST="${host:-127.0.0.1}"; BIND_PORT="${port:-8000}"
+    HEALTH_URL="http://${BIND_HOST}:${BIND_PORT}/health"
+}
+
+systemd_managed() { command -v systemctl >/dev/null 2>&1 && systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; }
+
+install_systemd_unit() {
+    command -v systemctl >/dev/null 2>&1 || { log_warn "无 systemd，跳过 unit 安装（将用 nohup 模式）"; return 0; }
+    [[ -f "${SERVICE_TPL}" ]] || { log_warn "缺少 ${SERVICE_TPL}，跳过 unit 安装"; return 0; }
+    require_cmd envsubst
+    local run_user run_home
+    run_user="${RUN_USER:-$(id -un)}"
+    run_home="$(eval echo "~${run_user}")"
+    RUN_USER="${run_user}" RUN_USER_HOME="${run_home}" BACKEND_DIR="${BACKEND}" \
+    CONFIG_ENV_VAR="${CONFIG_ENV_VAR}" CONFIG_FILE="${CONFIG_FILE}" APP_MODULE="${APP_MODULE}" \
+    UVICORN_HOST="${BIND_HOST}" UVICORN_PORT="${BIND_PORT}" SERVICE_NAME="${SERVICE_NAME}" \
+        envsubst < "${SERVICE_TPL}" | ${SUDO} tee "/etc/systemd/system/${SERVICE_NAME}.service" >/dev/null
+    ${SUDO} systemctl daemon-reload
+    ${SUDO} systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    log_info "已安装 ${SERVICE_NAME}.service（bind ${BIND_HOST}:${BIND_PORT}）"
+}
+
+svc_start() {
+    if systemd_managed; then ${SUDO} systemctl start "${SERVICE_NAME}"; return; fi
+    if [[ -f "${API_PID}" ]] && kill -0 "$(cat "${API_PID}")" 2>/dev/null; then log_info "已在运行"; return; fi
+    ( cd "${BACKEND}" && nohup env "${CONFIG_ENV_VAR}=${CONFIG_FILE}" \
+        uv run uvicorn "${APP_MODULE}" --host "${BIND_HOST}" --port "${BIND_PORT}" \
+        >> "${LOG_DIR}/api.log" 2>&1 & echo $! > "${API_PID}" )
+    log_info "nohup 启动，日志 ${LOG_DIR}/api.log"
+}
+svc_stop() {
+    if systemd_managed; then ${SUDO} systemctl stop "${SERVICE_NAME}"; return; fi
+    [[ -f "${API_PID}" ]] && kill "$(cat "${API_PID}")" 2>/dev/null || true
+    rm -f "${API_PID}"
+}
+svc_restart() { svc_stop; sleep 1; svc_start; }
+
+# 重启后必须健康检查；失败要顺手把日志尾部打出来，省掉用户再敲一条命令。
+health_check() {
+    log_step "健康检查 ${HEALTH_URL}"
+    local i
+    for i in $(seq 1 20); do
+        if curl -fsS --max-time 3 "${HEALTH_URL}" >/dev/null 2>&1; then log_info "健康检查通过"; return 0; fi
+        sleep 1
+    done
+    log_err "健康检查失败（20s 超时）"
+    if systemd_managed; then ${SUDO} journalctl -u "${SERVICE_NAME}" -n 40 --no-pager || true
+    else tail -n 40 "${LOG_DIR}/api.log" 2>/dev/null || true; fi
+    return 1
+}
+
+alembic_current() { (( HAS_MIGRATIONS )) || { echo "-"; return; }; (cd "${BACKEND}" && uv run alembic current 2>/dev/null | tail -1) || echo "?"; }
+alembic_head()    { (( HAS_MIGRATIONS )) || { echo "-"; return; }; (cd "${BACKEND}" && uv run alembic heads 2>/dev/null | head -1 | awk '{print $1}') || echo "?"; }
+save_last_deploy() { printf 'sha=%s\nrev=%s\nat=%s\n' "$1" "$2" "$(date '+%F %T')" > "${LAST_DEPLOY_FILE}"; }
+
+install_deps() {
+    log_step "安装后端依赖"
+    (cd "${BACKEND}" && uv sync)
+    if [[ -n "${FRONTEND}" && -f "${FRONTEND}/package.json" ]]; then
+        log_step "安装前端依赖"; (cd "${FRONTEND}" && pnpm install --frozen-lockfile)
+    fi
+}
+run_migrations() {
+    (( HAS_MIGRATIONS )) || return 0
+    log_step "数据库迁移"
+    (cd "${BACKEND}" && uv run alembic upgrade head)
+}
+build_frontend() {
+    [[ -n "${FRONTEND}" && -f "${FRONTEND}/package.json" ]] || return 0
+    log_step "构建前端"; (cd "${FRONTEND}" && pnpm build)
+}
+
+cmd_init() {
+    require_cmd git python3 uv curl
+    config_gate
+    resolve_bind
+    install_deps
+    run_migrations
+    build_frontend
+    install_systemd_unit
+    svc_start
+    health_check
+    save_last_deploy "$(git -C "${ROOT}" rev-parse HEAD)" "$(alembic_current)"
+    log_info "init 完成"
+}
+
+cmd_update() {
+    log_step "预检"
+    [[ -z "$(git -C "${ROOT}" status --porcelain)" ]] || { log_err "工作区有未提交改动，先处理"; git -C "${ROOT}" status --short; exit 1; }
+    require_cmd git python3 uv curl
+    config_gate
+    resolve_bind
+
+    local prev_sha prev_rev new_sha
+    prev_sha="$(git -C "${ROOT}" rev-parse HEAD)"; prev_rev="$(alembic_current)"
+    save_last_deploy "${prev_sha}" "${prev_rev}"
+    log_info "当前 sha=$(git -C "${ROOT}" rev-parse --short=12 HEAD) rev=${prev_rev}"
+
+    log_step "拉取代码"
+    git -C "${ROOT}" fetch --prune --tags
+    git -C "${ROOT}" pull --ff-only
+    new_sha="$(git -C "${ROOT}" rev-parse HEAD)"
+
+    # sha 没变也要查漂移：上次部署可能死在迁移 / 构建 / 启动阶段
+    if [[ "${prev_sha}" == "${new_sha}" ]]; then
+        local drift=""
+        if (( HAS_MIGRATIONS )) && [[ "$(alembic_current)" != *"$(alembic_head)"* ]]; then
+            drift="迁移未到 head"
+        elif [[ -n "${FRONTEND}" && -f "${FRONTEND}/package.json" && ! -f "${FRONTEND}/dist/index.html" ]]; then
+            drift="前端 dist 缺失"
+        elif ! curl -fsS --max-time 3 "${HEALTH_URL}" >/dev/null 2>&1; then
+            drift="服务未响应健康检查"
+        fi
+        if [[ -z "${drift}" ]]; then log_info "已是最新且状态一致，无需更新"; return 0; fi
+        log_warn "sha 未变但检测到漂移（${drift}），继续同步"
+    fi
+
+    install_deps
+    # 迁移失败绝不重启服务，并把代码退回旧 sha——让线上继续跑旧版本，而不是半新半旧
+    if ! run_migrations; then
+        log_err "迁移失败，回退代码到 ${prev_sha:0:12} 并保持服务不动"
+        git -C "${ROOT}" reset --hard "${prev_sha}"
+        exit 1
+    fi
+    build_frontend
+    svc_restart
+    health_check
+    save_last_deploy "${new_sha}" "$(alembic_current)"
+    log_info "update 完成"
+}
+
+cmd_status() {
+    resolve_bind
+    echo "git      : $(git -C "${ROOT}" rev-parse --short=12 HEAD) ($(git -C "${ROOT}" rev-parse --abbrev-ref HEAD))"
+    echo "migration: $(alembic_current)  head=$(alembic_head)"
+    if systemd_managed; then echo "service  : $(systemctl is-active "${SERVICE_NAME}") / $(systemctl is-enabled "${SERVICE_NAME}" 2>/dev/null)"
+    elif [[ -f "${API_PID}" ]]; then echo "service  : nohup pid $(cat "${API_PID}")"
+    else echo "service  : 未运行"; fi
+    curl -fsS --max-time 3 "${HEALTH_URL}" >/dev/null 2>&1 && echo "health   : ok (${HEALTH_URL})" || echo "health   : FAIL (${HEALTH_URL})"
+    [[ -f "${LAST_DEPLOY_FILE}" ]] && { echo "--- .last_deploy ---"; cat "${LAST_DEPLOY_FILE}"; }
+}
+
+cmd_logs() {
+    if systemd_managed; then ${SUDO} journalctl -fu "${SERVICE_NAME}" "$@"
+    else tail -f "${LOG_DIR}/api.log" "$@"; fi
+}
+
+usage() { sed -n '2,12p' "${BASH_SOURCE[0]}"; }
+
+cmd="${1:-}"; shift || true
+case "${cmd}" in
+    init)    cmd_init "$@" ;;
+    update)  cmd_update "$@" ;;
+    status)  cmd_status "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    restart) resolve_bind; install_systemd_unit; svc_restart; health_check ;;
+    start)   resolve_bind; svc_start; health_check ;;
+    stop)    svc_stop; log_info "已停止" ;;
+    -h|--help|help|"") usage ;;
+    *)       log_err "未知子命令: ${cmd}"; usage; exit 2 ;;
+esac

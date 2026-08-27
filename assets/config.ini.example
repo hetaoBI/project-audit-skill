@@ -1,0 +1,37 @@
+; <项目名> 配置样例。拷成 config.ini 后填写真实值。
+; config.ini 必须进 .gitignore；本文件（example）进 git。
+; 单项可用环境变量覆盖：<PROJ>_ 前缀 + 大写字段名，如 <PROJ>_DATABASE_URL。
+; 配置文件路径由环境变量 <PROJ>_CONFIG 指定（测试会把它指向本文件）。
+
+[app]
+; dev 启用 mock 登录等便利功能；部署服务器改 prod
+env = dev
+storage_dir = ./storage
+log_dir = ./logs
+
+[server]
+; 后端监听地址与端口。部署脚本从这里读出来渲染 systemd unit 和健康检查 URL，
+; 所以这是端口的唯一真相源——别在脚本或代码里再写一份。
+host = 127.0.0.1
+port = 8000
+; 前端地址（cors / redirect_uri 据此派生，留空即用下面这组）
+frontend_host = localhost
+frontend_port = 5173
+
+[database]
+; 生产：mysql+pymysql://user:pass@host:3306/db?charset=utf8mb4
+; 测试：由 conftest 覆盖为本地 SQLite，绝不连生产库
+url = mysql+pymysql://user:password@127.0.0.1:3306/dbname?charset=utf8mb4
+
+[security]
+; 部署时务必换成随机值
+jwt_secret = change-me
+token_ttl_hours = 6
+
+[feishu]
+; 企业自建应用凭证；不用飞书登录就整段删掉
+app_id =
+app_secret =
+; 留空则据 [server] frontend_host/port 派生
+redirect_uri =
+admin_open_ids =
